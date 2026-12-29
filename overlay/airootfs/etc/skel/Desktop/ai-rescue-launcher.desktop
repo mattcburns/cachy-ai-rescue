@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Cachy AI Rescue Launcher
+Comment=Launch the interactive diagnostic dashboard with Antigravity (agy) and Grok Build (grok)
+Exec=konsole -e /usr/local/bin/rescue-launcher
+Icon=utilities-terminal
+Terminal=false
+Categories=System;Utility;

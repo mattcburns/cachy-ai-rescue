@@ -1,0 +1,8 @@
+upstream/
+build/
+out/
+*.iso
+*.iso.sha256
+*.qcow2
+*.img
+.env

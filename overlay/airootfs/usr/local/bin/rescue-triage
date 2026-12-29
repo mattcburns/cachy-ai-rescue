@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# Non-destructive, read-only diagnostic snapshot collector for Cachy AI Rescue.
+
+set -uo pipefail
+
+TARGET_DIR=""
+CUSTOM_OUT=""
+
+usage() {
+    cat <<'EOF'
+Usage: rescue-triage [options]
+
+Collect a non-destructive, read-only diagnostic snapshot into
+/tmp/rescue-report-<YYYYMMDD-HHMMSS>/ (or /mnt/persist/rescue-logs/ if mounted)
+and update /tmp/rescue-report-latest.
+
+Options:
+  --target <dir>   Inspect a mounted target OS directory (default: /mnt/target if mounted)
+  --out <dir>      Write report into a specific directory
+  -h, --help       Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --target)
+            TARGET_DIR="${2:-}"
+            shift 2
+            ;;
+        --out)
+            CUSTOM_OUT="${2:-}"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+run_priv() {
+    if [[ $EUID -eq 0 ]]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo -n "$@" 2>/dev/null || sudo "$@"
+    else
+        "$@"
+    fi
+}
+
+has_cmd() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+write_section() {
+    local file="$1"
+    local title="$2"
+    shift 2
+    {
+        printf '=== %s ===\n' "$title"
+        "$@" 2>&1 || printf '[exit %d]\n' "$?"
+        printf '\n'
+    } >> "$file"
+}
+
+STAMP="$(date +%Y%m%d-%H%M%S)"
+if [[ -n "$CUSTOM_OUT" ]]; then
+    REPORT_DIR="$CUSTOM_OUT"
+elif mountpoint -q /mnt/persist 2>/dev/null && [[ -d /mnt/persist/rescue-logs ]] && [[ -w /mnt/persist/rescue-logs ]]; then
+    REPORT_DIR="/mnt/persist/rescue-logs/rescue-report-${STAMP}"
+else
+    REPORT_DIR="/tmp/rescue-report-${STAMP}"
+fi
+
+mkdir -p "$REPORT_DIR"
+echo "Collecting read-only diagnostic snapshot into: $REPORT_DIR"
+
+# Auto-detect /mnt/target if not explicitly passed
+if [[ -z "$TARGET_DIR" ]] && mountpoint -q /mnt/target 2>/dev/null; then
+    TARGET_DIR="/mnt/target"
+fi
+
+# 1. System summary
+SYSTEM_FILE="${REPORT_DIR}/system.txt"
+: > "$SYSTEM_FILE"
+write_section "$SYSTEM_FILE" "Date & Host" date -Is
+write_section "$SYSTEM_FILE" "Kernel" uname -a
+write_section "$SYSTEM_FILE" "OS Release" cat /etc/os-release
+if has_cmd inxi; then
+    write_section "$SYSTEM_FILE" "Hardware (inxi -Fazy)" inxi -Fazy
+fi
+if has_cmd dmidecode; then
+    write_section "$SYSTEM_FILE" "DMI System" run_priv dmidecode -t system
+    write_section "$SYSTEM_FILE" "DMI BIOS" run_priv dmidecode -t bios
+    write_section "$SYSTEM_FILE" "DMI Memory" run_priv dmidecode -t memory
+fi
+write_section "$SYSTEM_FILE" "Memory Usage" free -h
+write_section "$SYSTEM_FILE" "Uptime" uptime
+
+# 2. PCI / USB
+PCI_USB_FILE="${REPORT_DIR}/pci-usb.txt"
+: > "$PCI_USB_FILE"
+if has_cmd lspci; then
+    write_section "$PCI_USB_FILE" "PCI Devices (lspci -nnk)" lspci -nnk
+fi
+if has_cmd lsusb; then
+    write_section "$PCI_USB_FILE" "USB Devices (lsusb)" lsusb
+fi
+
+# 3. Storage layout
+STORAGE_FILE="${REPORT_DIR}/storage.txt"
+: > "$STORAGE_FILE"
+write_section "$STORAGE_FILE" "Block Devices (lsblk)" lsblk -f -o +MODEL,SIZE,RO,TRAN
+if has_cmd blkid; then
+    write_section "$STORAGE_FILE" "Block IDs (blkid)" run_priv blkid
+fi
+if has_cmd btrfs; then
+    write_section "$STORAGE_FILE" "Btrfs Filesystems" run_priv btrfs filesystem show
+fi
+if has_cmd lvs; then
+    write_section "$STORAGE_FILE" "LVM Volumes" run_priv lvs -a -o +devices
+fi
+if [[ -r /proc/mdstat ]]; then
+    write_section "$STORAGE_FILE" "RAID Status (/proc/mdstat)" cat /proc/mdstat
+fi
+
+# 4. SMART / NVMe health
+SMART_FILE="${REPORT_DIR}/smart.txt"
+: > "$SMART_FILE"
+SMART_WARNINGS=0
+mapfile -t DISKS < <(lsblk -dnpo NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}')
+if [[ ${#DISKS[@]} -eq 0 ]]; then
+    echo "No physical disks detected." >> "$SMART_FILE"
+else
+    for dev in "${DISKS[@]}"; do
+        if [[ "$dev" == /dev/nvme* ]] && has_cmd nvme; then
+            write_section "$SMART_FILE" "NVMe SMART Log: $dev" run_priv nvme smart-log "$dev"
+            if grep -qiE 'critical_warning\s*:\s*0x0*[1-9a-f]|media_errors\s*:\s*[1-9]' "$SMART_FILE"; then
+                SMART_WARNINGS=1
+            fi
+        fi
+        if has_cmd smartctl; then
+            OUT="$(run_priv smartctl -H -A "$dev" 2>&1 || true)"
+            {
+                printf '=== SMART: %s ===\n%s\n\n' "$dev" "$OUT"
+            } >> "$SMART_FILE"
+            if grep -qiE 'FAILED|FAILING_NOW|Pre-fail.*NOW|Reallocated_Sector_Ct.*[1-9][0-9]*$' <<< "$OUT"; then
+                SMART_WARNINGS=1
+            fi
+        fi
+    done
+fi
+
+# 5. Boot / EFI
+BOOT_FILE="${REPORT_DIR}/boot.txt"
+: > "$BOOT_FILE"
+if [[ -d /sys/firmware/efi ]]; then
+    echo "Firmware mode: UEFI" >> "$BOOT_FILE"
+    if has_cmd efibootmgr; then
+        write_section "$BOOT_FILE" "EFI Boot Manager" efibootmgr -v
+    fi
+else
+    echo "Firmware mode: Legacy BIOS" >> "$BOOT_FILE"
+fi
+write_section "$BOOT_FILE" "Kernel Cmdline" cat /proc/cmdline
+write_section "$BOOT_FILE" "Mounts (findmnt)" findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS
+
+# 6. Network
+NET_FILE="${REPORT_DIR}/network.txt"
+: > "$NET_FILE"
+if has_cmd nmcli; then
+    write_section "$NET_FILE" "NetworkManager General" nmcli general status
+    write_section "$NET_FILE" "NetworkManager Devices" nmcli device status
+fi
+if has_cmd ip; then
+    write_section "$NET_FILE" "IP Addresses" ip -br addr
+    write_section "$NET_FILE" "IP Routes" ip route
+fi
+if has_cmd rfkill; then
+    write_section "$NET_FILE" "RFKill Status" rfkill list
+fi
+
+# 7. dmesg warnings & errors
+DMESG_FILE="${REPORT_DIR}/dmesg-errors.txt"
+: > "$DMESG_FILE"
+write_section "$DMESG_FILE" "Kernel Warnings & Errors (dmesg)" run_priv dmesg -T --level=err,warn
+
+# 8. Thermal sensors
+SENSORS_FILE="${REPORT_DIR}/sensors.txt"
+: > "$SENSORS_FILE"
+if has_cmd sensors; then
+    write_section "$SENSORS_FILE" "Hardware Sensors" sensors
+else
+    echo "lm_sensors not installed." >> "$SENSORS_FILE"
+fi
+
+# 9. Optional target OS inspection (read-only)
+TARGET_FILE="${REPORT_DIR}/target-os.txt"
+if [[ -n "$TARGET_DIR" && -d "$TARGET_DIR" ]]; then
+    : > "$TARGET_FILE"
+    echo "Inspecting target OS (read-only): $TARGET_DIR" >> "$TARGET_FILE"
+    for rel in etc/os-release etc/fstab etc/crypttab etc/default/grub etc/mkinitcpio.conf; do
+        if [[ -r "${TARGET_DIR}/${rel}" ]]; then
+            write_section "$TARGET_FILE" "Target /${rel}" cat "${TARGET_DIR}/${rel}"
+        fi
+    done
+    if [[ -d "${TARGET_DIR}/boot" ]]; then
+        write_section "$TARGET_FILE" "Target /boot listing" ls -la "${TARGET_DIR}/boot"
+    fi
+    if [[ -d "${TARGET_DIR}/var/log/journal" ]] && has_cmd journalctl; then
+        write_section "$TARGET_FILE" "Target Journal Errors (last 100)" \
+            run_priv journalctl -D "${TARGET_DIR}/var/log/journal" -p err -n 100 --no-pager
+    fi
+    if [[ -r "${TARGET_DIR}/var/log/pacman.log" ]]; then
+        write_section "$TARGET_FILE" "Target pacman.log (tail 60)" tail -n 60 "${TARGET_DIR}/var/log/pacman.log"
+    fi
+fi
+
+# 10. Summary Markdown
+SUMMARY_FILE="${REPORT_DIR}/SUMMARY.md"
+FW_MODE="Legacy BIOS"
+[[ -d /sys/firmware/efi ]] && FW_MODE="UEFI"
+
+DMESG_ERR_COUNT=0
+DMESG_ERR_COUNT="$(grep -c '^\[.*\]' "$DMESG_FILE" 2>/dev/null || true)"
+
+TARGET_STATUS="Not mounted"
+if [[ -n "$TARGET_DIR" && -d "$TARGET_DIR" ]]; then
+    TARGET_OPTS="$(findmnt -no OPTIONS "$TARGET_DIR" 2>/dev/null || echo unknown)"
+    TARGET_STATUS="\`$TARGET_DIR\` (options: \`$TARGET_OPTS\`)"
+fi
+
+{
+    cat <<EOF
+# Cachy AI Rescue — Diagnostic Summary
+
+- **Captured:** $(date -Is)
+- **Report directory:** \`${REPORT_DIR}\`
+- **Live kernel:** \`$(uname -r)\`
+- **Firmware mode:** ${FW_MODE}
+- **Target OS:** ${TARGET_STATUS}
+- **Detected disks:** ${#DISKS[@]} (${DISKS[*]:-none})
+- **SMART / NVMe warning flag:** $([[ $SMART_WARNINGS -eq 1 ]] && echo "WARNING — inspect smart.txt immediately!" || echo "No obvious failure flags detected")
+- **dmesg warning/error lines:** ${DMESG_ERR_COUNT}
+
+## Report Files
+
+- [\`system.txt\`](${SYSTEM_FILE}) — Kernel, OS, DMI, memory, inxi hardware inventory
+- [\`pci-usb.txt\`](${PCI_USB_FILE}) — PCI drivers (\`lspci -nnk\`) and USB devices
+- [\`storage.txt\`](${STORAGE_FILE}) — \`lsblk\`, \`blkid\`, Btrfs, LVM, RAID
+- [\`smart.txt\`](${SMART_FILE}) — SMART / NVMe health logs
+- [\`boot.txt\`](${BOOT_FILE}) — EFI boot entries, kernel cmdline, mounts
+- [\`network.txt\`](${NET_FILE}) — NetworkManager, interfaces, routes, rfkill
+- [\`dmesg-errors.txt\`](${DMESG_FILE}) — Kernel warnings and errors
+- [\`sensors.txt\`](${SENSORS_FILE}) — Temperature and fan sensors
+EOF
+    if [[ -f "$TARGET_FILE" ]]; then
+        echo "- [\`target-os.txt\`](${TARGET_FILE}) — Target OS configs, /boot listing, journal errors, pacman.log"
+    fi
+    cat <<'EOF'
+
+## Next Step
+
+Review this summary with `agy` or `grok` from `~/rescue-workspace`:
+- Keep `/mnt/target` **read-only** while diagnosing.
+- If `smart.txt` reports failing hardware, stop repairs and back up data immediately.
+EOF
+} > "$SUMMARY_FILE"
+
+ln -sfn "$REPORT_DIR" /tmp/rescue-report-latest
+echo "Done. Summary: ${SUMMARY_FILE}"
+echo "Latest symlink: /tmp/rescue-report-latest -> ${REPORT_DIR}"

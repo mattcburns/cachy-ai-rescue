@@ -1,0 +1,14 @@
+============================================================
+  Cachy AI Rescue — Live Diagnostic & Repair Environment
+============================================================
+  Base:    CachyOS Live ISO + KDE Plasma
+  Agents:  Antigravity CLI (agy) | Grok Build (grok)
+  Rules:   Read-only inspection FIRST. Confirm before writes.
+
+  Commands:
+    rescue-launcher        Interactive rescue dashboard
+    rescue-triage          Read-only diagnostic snapshot
+    rescue-mount           Scan / mount target OS (RO default)
+    rescue-persist         Mount optional RESCUE_PERSIST USB
+    rescue-update-agents   Install / update agy & grok
+============================================================

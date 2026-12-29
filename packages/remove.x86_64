@@ -1,0 +1,6 @@
+# Upstream packages excluded from this dedicated diagnostic/rescue ISO
+# Exact line matches are stripped from packages_desktop.x86_64.
+
+cachyos-calamares
+cachyos-cli-installer-new
+cachyos-hello

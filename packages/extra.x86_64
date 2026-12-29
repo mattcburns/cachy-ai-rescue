@@ -1,0 +1,36 @@
+# Extra packages merged into upstream CachyOS packages_desktop.x86_64
+# One package name per line; comments and blank lines are ignored.
+
+# CLI and workspace ergonomics
+jq
+ripgrep
+fd
+fzf
+tmux
+tree
+ncdu
+fastfetch
+git
+python
+github-cli
+
+# Hardware, firmware, storage, and performance diagnostics
+btop
+htop
+iotop
+lm_sensors
+pciutils
+lshw
+stress-ng
+memtester
+strace
+hdparm
+efitools
+sbsigntools
+fwupd
+
+# Network diagnostics
+iperf3
+mtr
+socat
+whois

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Runtime installer/updater for standalone agy and grok binaries in /usr/local/bin.
+
+set -euo pipefail
+
+DO_AGY=0
+DO_GROK=0
+
+usage() {
+    cat <<'EOF'
+Usage: rescue-update-agents [--agy] [--grok]
+
+Install or update Antigravity CLI (agy) and/or Grok Build (grok) as standalone
+ELF binaries in /usr/local/bin/. Defaults to updating both.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --agy)  DO_AGY=1; shift ;;
+        --grok) DO_GROK=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ $DO_AGY -eq 0 && $DO_GROK -eq 0 ]]; then
+    DO_AGY=1
+    DO_GROK=1
+fi
+
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
+
+install_agy() {
+    echo ">>> Installing / updating Antigravity CLI (agy)..."
+    mkdir -p "${TMPDIR}/agy-bin"
+    curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir "${TMPDIR}/agy-bin"
+    local bin="${TMPDIR}/agy-bin/agy"
+    local real_bin
+    real_bin="$(readlink -f "$bin")"
+    if [[ ! -s "$real_bin" ]] || ! "$real_bin" --version >/dev/null 2>&1; then
+        echo "Error: downloaded agy binary failed verification." >&2
+        exit 1
+    fi
+    sudo install -Dm755 "$real_bin" /usr/local/bin/agy
+    echo "Installed agy: $(/usr/local/bin/agy --version 2>&1 | head -n1)"
+}
+
+install_grok() {
+    echo ">>> Installing / updating Grok Build (grok)..."
+    mkdir -p "${TMPDIR}/grok-home" "${TMPDIR}/grok-bin"
+    HOME="${TMPDIR}/grok-home" GROK_BIN_DIR="${TMPDIR}/grok-bin" \
+        bash -c 'curl -fsSL https://x.ai/cli/install.sh | bash'
+    local bin="${TMPDIR}/grok-bin/grok"
+    local real_bin
+    # Resolve symlink from $GROK_BIN_DIR/grok -> $HOME/.grok/downloads/grok-linux-x86_64
+    real_bin="$(readlink -f "$bin")"
+    if [[ ! -s "$real_bin" ]] || ! "$real_bin" --version >/dev/null 2>&1; then
+        echo "Error: downloaded grok binary failed verification." >&2
+        exit 1
+    fi
+    sudo install -Dm755 "$real_bin" /usr/local/bin/grok
+    echo "Installed grok: $(/usr/local/bin/grok --version 2>&1 | head -n1)"
+}
+
+[[ $DO_AGY -eq 1 ]] && install_agy
+[[ $DO_GROK -eq 1 ]] && install_grok
+echo "Done."

@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Optional USB persistence helper for Cachy AI Rescue (label: RESCUE_PERSIST).
+
+set -euo pipefail
+
+MOUNT_POINT="/mnt/persist"
+MAPPER_NAME="rescue_persist"
+LABEL="RESCUE_PERSIST"
+
+usage() {
+    cat <<'EOF'
+Usage: rescue-persist <command>
+
+Commands:
+  --mount    Locate RESCUE_PERSIST partition (LUKS or ext4), mount at /mnt/persist,
+             and link ~/.gemini, ~/.grok, and ~/rescue-logs.
+  --status   Show persistence mount status and free space.
+  --umount   Sync, unmount /mnt/persist, and close /dev/mapper/rescue_persist if open.
+  -h, --help Show this help message.
+EOF
+}
+
+find_persist_dev() {
+    local dev=""
+    dev="$(sudo blkid -L "$LABEL" 2>/dev/null || true)"
+    if [[ -z "$dev" ]]; then
+        dev="$(lsblk -rnpo NAME,PARTLABEL | awk -v lbl="$LABEL" '$2==lbl {print $1; exit}')"
+    fi
+    printf '%s' "$dev"
+}
+
+link_dir() {
+    local src="$1"
+    local dst="$2"
+
+    mkdir -p "$dst"
+    if [[ -L "$src" ]]; then
+        local current
+        current="$(readlink -f "$src" 2>/dev/null || true)"
+        if [[ "$current" == "$(readlink -f "$dst")" ]]; then
+            return 0
+        fi
+        rm -f "$src"
+    elif [[ -d "$src" ]]; then
+        cp -an "${src}/." "${dst}/" 2>/dev/null || true
+        rm -rf "$src"
+    elif [[ -e "$src" ]]; then
+        echo "Warning: $src exists and is not a directory or symlink; skipping link." >&2
+        return 0
+    fi
+    ln -s "$dst" "$src"
+}
+
+cmd_mount() {
+    if ! mountpoint -q "$MOUNT_POINT"; then
+        local dev
+        dev="$(find_persist_dev)"
+        if [[ -z "$dev" || ! -b "$dev" ]]; then
+            echo "No partition found with LABEL=${LABEL} or PARTLABEL=${LABEL}." >&2
+            echo "Tip: create one on your host using scripts/create-persist-usb.sh." >&2
+            exit 1
+        fi
+
+        local fstype mount_dev="$dev"
+        fstype="$(sudo blkid -o value -s TYPE "$dev" 2>/dev/null || true)"
+        if [[ "$fstype" == "crypto_LUKS" ]]; then
+            echo "Unlocking encrypted persistence partition $dev..."
+            sudo cryptsetup open "$dev" "$MAPPER_NAME"
+            mount_dev="/dev/mapper/${MAPPER_NAME}"
+        fi
+
+        sudo mkdir -p "$MOUNT_POINT"
+        echo "Mounting $mount_dev -> $MOUNT_POINT..."
+        sudo mount "$mount_dev" "$MOUNT_POINT"
+    fi
+
+    sudo chown "$(id -u):$(id -g)" "$MOUNT_POINT"
+    mkdir -p "${MOUNT_POINT}/gemini" "${MOUNT_POINT}/grok" "${MOUNT_POINT}/gh" \
+             "${MOUNT_POINT}/rescue-logs" "${MOUNT_POINT}/backups"
+    chown -R "$(id -u):$(id -g)" "${MOUNT_POINT}/gemini" "${MOUNT_POINT}/grok" \
+             "${MOUNT_POINT}/gh" "${MOUNT_POINT}/rescue-logs" "${MOUNT_POINT}/backups" 2>/dev/null || true
+
+    link_dir "${HOME}/.gemini" "${MOUNT_POINT}/gemini"
+    link_dir "${HOME}/.grok" "${MOUNT_POINT}/grok"
+    link_dir "${HOME}/rescue-logs" "${MOUNT_POINT}/rescue-logs"
+
+    echo "Persistence ready at ${MOUNT_POINT}:"
+    echo "  ~/.gemini     -> ${MOUNT_POINT}/gemini"
+    echo "  ~/.grok       -> ${MOUNT_POINT}/grok"
+    echo "  ~/rescue-logs -> ${MOUNT_POINT}/rescue-logs"
+    echo "  Backups       -> ${MOUNT_POINT}/backups"
+    df -h "$MOUNT_POINT"
+}
+
+cmd_status() {
+    if mountpoint -q "$MOUNT_POINT"; then
+        local src
+        src="$(findmnt -no SOURCE "$MOUNT_POINT")"
+        echo "Persistence: MOUNTED (${src} -> ${MOUNT_POINT})"
+        df -h "$MOUNT_POINT"
+    else
+        local dev
+        dev="$(find_persist_dev || true)"
+        if [[ -n "$dev" ]]; then
+            echo "Persistence: UNMOUNTED (found ${dev})"
+        else
+            echo "Persistence: NOT FOUND (no ${LABEL} partition detected)"
+        fi
+    fi
+}
+
+cmd_umount() {
+    if mountpoint -q "$MOUNT_POINT"; then
+        sync
+        sudo umount "$MOUNT_POINT"
+        echo "Unmounted ${MOUNT_POINT}."
+    else
+        echo "${MOUNT_POINT} is not mounted."
+    fi
+    if [[ -e "/dev/mapper/${MAPPER_NAME}" ]]; then
+        sudo cryptsetup close "$MAPPER_NAME"
+        echo "Closed /dev/mapper/${MAPPER_NAME}."
+    fi
+}
+
+case "${1:---status}" in
+    --mount)  cmd_mount ;;
+    --status) cmd_status ;;
+    --umount) cmd_umount ;;
+    -h|--help) usage ;;
+    *)
+        echo "Unknown option: $1" >&2
+        usage >&2
+        exit 1
+        ;;
+esac

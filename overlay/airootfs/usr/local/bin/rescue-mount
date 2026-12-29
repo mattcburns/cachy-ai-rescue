@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# Read-only-first target OS mount helper for Cachy AI Rescue.
+
+set -euo pipefail
+
+MOUNT_POINT="/mnt/target"
+BACKUP_DIR="/tmp/rescue-backups"
+MAPPER_NAME="rescue_target"
+
+usage() {
+    cat <<'EOF'
+Usage: rescue-mount [command]
+
+Commands:
+  --scan (default)
+      List block devices, filesystems, LUKS containers, and likely root/EFI partitions.
+
+  --mount <device> [--esp <esp-device>] [--rw] [--subvol <name>]
+      Mount a target OS root partition at /mnt/target.
+      Defaults to READ-ONLY (ro,norecovery for ext4/xfs; ro for btrfs/vfat/ntfs).
+      LUKS devices are opened interactively as /dev/mapper/rescue_target.
+      Btrfs '@' subvolume is detected automatically unless --subvol is specified.
+
+  --remount-rw
+      Requires typing YES. Backs up parent disk GPT table, then remounts /mnt/target RW.
+
+  --chroot
+      Refuses if /mnt/target is mounted read-only; otherwise launches cachy-chroot
+      (or arch-chroot /mnt/target).
+
+  --umount
+      Recursively unmount /mnt/target and close /dev/mapper/rescue_target if open.
+
+  -h, --help
+      Show this help message.
+EOF
+}
+
+backup_gpt_for_dev() {
+    local dev="$1"
+    local real_dev pkname disk backup_file
+    if ! command -v sgdisk >/dev/null 2>&1; then
+        return 0
+    fi
+    real_dev="$(readlink -f "$dev" 2>/dev/null || echo "$dev")"
+    pkname="$(lsblk -no PKNAME "$real_dev" 2>/dev/null | head -n1 || true)"
+    if [[ -z "$pkname" && "$real_dev" == /dev/mapper/* ]]; then
+        pkname="$(lsblk -sno PKNAME "$real_dev" 2>/dev/null | tail -n1 || true)"
+    fi
+    if [[ -z "$pkname" ]]; then
+        return 0
+    fi
+    disk="/dev/${pkname}"
+    if [[ -b "$disk" ]]; then
+        mkdir -p "$BACKUP_DIR"
+        if mountpoint -q /mnt/persist 2>/dev/null && [[ -d /mnt/persist/backups ]]; then
+            BACKUP_DIR="/mnt/persist/backups"
+        fi
+        backup_file="${BACKUP_DIR}/${pkname}-gpt-$(date +%Y%m%d-%H%M%S).bak"
+        if sudo sgdisk --backup="$backup_file" "$disk" >/dev/null 2>&1; then
+            echo "Backed up GPT table for ${disk} -> ${backup_file}"
+        fi
+    fi
+}
+
+confirm_rw() {
+    cat <<'EOF'
+
+============================================================
+  WARNING: READ-WRITE MOUNT REQUESTED
+============================================================
+  Mounting the target laptop's filesystem read-write allows
+  modifications and journal replay on the disk.
+
+  Only proceed if you have finished read-only triage and
+  checked SMART/NVMe health in rescue-triage.
+============================================================
+EOF
+    local reply
+    read -r -p "Type YES to continue with read-write mount: " reply
+    if [[ "$reply" != "YES" ]]; then
+        echo "Aborted. Target remains untouched / read-only."
+        exit 1
+    fi
+}
+
+cmd_scan() {
+    echo "=== Block Devices ==="
+    lsblk -f -o NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,UUID,MOUNTPOINTS
+    echo
+    echo "=== Likely Rescue Candidates ==="
+    lsblk -rnpo NAME,TYPE,FSTYPE,PARTTYPE,PARTLABEL | while read -r name type fstype parttype partlabel; do
+        [[ "$type" == "part" || "$type" == "crypt" ]] || continue
+        case "$fstype" in
+            crypto_LUKS)
+                echo "  [LUKS]  $name  (${partlabel:-no label})"
+                ;;
+            btrfs|ext4|xfs|ntfs)
+                echo "  [ROOT?] $name  fstype=$fstype  (${partlabel:-no label})"
+                ;;
+            vfat)
+                if [[ "${parttype,,}" == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" || "${partlabel,,}" == *efi* ]]; then
+                    echo "  [EFI]   $name  fstype=$fstype  (${partlabel:-EFI})"
+                fi
+                ;;
+        esac
+    done
+    echo
+    echo "Example (read-only): rescue-mount --mount /dev/nvme0n1p2 --esp /dev/nvme0n1p1"
+}
+
+is_mounted_rw() {
+    local opts
+    opts="$(findmnt -no OPTIONS "$MOUNT_POINT" 2>/dev/null || true)"
+    [[ ",${opts}," == *",rw,"* ]]
+}
+
+cmd_mount() {
+    local dev="" esp="" rw=0 subvol="" subvol_explicit=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --esp)
+                esp="${2:-}"
+                shift 2
+                ;;
+            --rw)
+                rw=1
+                shift
+                ;;
+            --subvol)
+                subvol="${2:-}"
+                subvol_explicit=1
+                shift 2
+                ;;
+            *)
+                if [[ -z "$dev" ]]; then
+                    dev="$1"
+                    shift
+                else
+                    echo "Unexpected argument: $1" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+    done
+
+    if [[ -z "$dev" || ! -b "$dev" ]]; then
+        echo "Error: valid block device required (got: '${dev}')." >&2
+        usage >&2
+        exit 1
+    fi
+
+    if mountpoint -q "$MOUNT_POINT"; then
+        echo "Error: $MOUNT_POINT is already mounted. Run 'rescue-mount --umount' first." >&2
+        exit 1
+    fi
+
+    if [[ $rw -eq 1 ]]; then
+        confirm_rw
+        backup_gpt_for_dev "$dev"
+    fi
+
+    local target_dev="$dev"
+    local fstype
+    fstype="$(sudo blkid -o value -s TYPE "$target_dev" 2>/dev/null || true)"
+
+    if [[ "$fstype" == "crypto_LUKS" ]]; then
+        echo "Opening LUKS container $target_dev as /dev/mapper/${MAPPER_NAME}..."
+        sudo cryptsetup open "$target_dev" "$MAPPER_NAME"
+        target_dev="/dev/mapper/${MAPPER_NAME}"
+        fstype="$(sudo blkid -o value -s TYPE "$target_dev" 2>/dev/null || true)"
+    fi
+
+    echo "Detected filesystem on ${target_dev}: ${fstype:-unknown}"
+
+    local opts=""
+    if [[ $rw -eq 1 ]]; then
+        opts="rw"
+    else
+        case "$fstype" in
+            ext4|xfs)
+                opts="ro,norecovery"
+                ;;
+            *)
+                opts="ro"
+                ;;
+        esac
+    fi
+
+    # Auto-detect Btrfs '@' subvolume when not specified
+    if [[ "$fstype" == "btrfs" && $subvol_explicit -eq 0 ]]; then
+        local probe_dir
+        probe_dir="$(mktemp -d)"
+        if sudo mount -o ro "$target_dev" "$probe_dir" 2>/dev/null; then
+            if sudo btrfs subvolume list "$probe_dir" 2>/dev/null | awk '{print $NF}' | grep -qx '@'; then
+                subvol="@"
+                echo "Auto-detected Btrfs root subvolume: @"
+            fi
+            sudo umount "$probe_dir" || true
+        fi
+        rmdir "$probe_dir" 2>/dev/null || true
+    fi
+
+    if [[ "$fstype" == "btrfs" && -n "$subvol" ]]; then
+        opts="${opts},subvol=${subvol}"
+    fi
+
+    sudo mkdir -p "$MOUNT_POINT"
+    echo "Mounting ${target_dev} -> ${MOUNT_POINT} (options: ${opts})"
+    sudo mount -o "$opts" "$target_dev" "$MOUNT_POINT"
+
+    if [[ -n "$esp" ]]; then
+        if [[ ! -b "$esp" ]]; then
+            echo "Warning: ESP device '$esp' is not a valid block device; skipping." >&2
+        else
+            local esp_mount="${MOUNT_POINT}/boot/efi"
+            if [[ -d "${MOUNT_POINT}/efi" && ! -d "${MOUNT_POINT}/boot/efi" ]]; then
+                esp_mount="${MOUNT_POINT}/efi"
+            fi
+            local esp_opts="ro"
+            [[ $rw -eq 1 ]] && esp_opts="rw"
+            sudo mkdir -p "$esp_mount"
+            echo "Mounting ESP ${esp} -> ${esp_mount} (options: ${esp_opts})"
+            sudo mount -o "$esp_opts" "$esp" "$esp_mount"
+        fi
+    fi
+
+    echo
+    findmnt -R "$MOUNT_POINT"
+    echo
+    if [[ $rw -eq 0 ]]; then
+        echo "Target is mounted READ-ONLY. Run 'rescue-mount --remount-rw' only after user approval."
+    fi
+}
+
+cmd_remount_rw() {
+    if ! mountpoint -q "$MOUNT_POINT"; then
+        echo "Error: $MOUNT_POINT is not mounted." >&2
+        exit 1
+    fi
+    if is_mounted_rw; then
+        echo "$MOUNT_POINT is already mounted read-write."
+        exit 0
+    fi
+    confirm_rw
+
+    local src
+    src="$(findmnt -no SOURCE "$MOUNT_POINT" | sed 's/\[.*\]$//')"
+    backup_gpt_for_dev "$src"
+
+    sudo mount -o remount,rw "$MOUNT_POINT"
+    echo "Remounted $MOUNT_POINT read-write."
+
+    for esp_mp in "${MOUNT_POINT}/boot/efi" "${MOUNT_POINT}/efi" "${MOUNT_POINT}/boot"; do
+        if mountpoint -q "$esp_mp" 2>/dev/null; then
+            sudo mount -o remount,rw "$esp_mp"
+            echo "Remounted $esp_mp read-write."
+        fi
+    done
+    findmnt -R "$MOUNT_POINT"
+}
+
+cmd_chroot() {
+    if ! mountpoint -q "$MOUNT_POINT"; then
+        echo "Error: $MOUNT_POINT is not mounted. Mount the target first with 'rescue-mount --mount <dev>'." >&2
+        exit 1
+    fi
+    if ! is_mounted_rw; then
+        echo "Refusing to chroot: $MOUNT_POINT is mounted READ-ONLY." >&2
+        echo "Complete triage first, then run 'rescue-mount --remount-rw' if approved." >&2
+        exit 1
+    fi
+    if command -v cachy-chroot >/dev/null 2>&1; then
+        echo "Launching cachy-chroot..."
+        exec sudo cachy-chroot
+    elif command -v arch-chroot >/dev/null 2>&1; then
+        echo "Launching arch-chroot $MOUNT_POINT..."
+        exec sudo arch-chroot "$MOUNT_POINT"
+    else
+        echo "Error: neither cachy-chroot nor arch-chroot is installed." >&2
+        exit 1
+    fi
+}
+
+cmd_umount() {
+    if mountpoint -q "$MOUNT_POINT"; then
+        echo "Syncing and recursively unmounting $MOUNT_POINT..."
+        sync
+        sudo umount -R "$MOUNT_POINT"
+    else
+        echo "$MOUNT_POINT is not mounted."
+    fi
+    if [[ -e "/dev/mapper/${MAPPER_NAME}" ]]; then
+        echo "Closing LUKS mapper /dev/mapper/${MAPPER_NAME}..."
+        sudo cryptsetup close "$MAPPER_NAME"
+    fi
+    echo "Cleanly unmounted."
+}
+
+if [[ $# -eq 0 ]]; then
+    cmd_scan
+    exit 0
+fi
+
+case "$1" in
+    --scan)
+        cmd_scan
+        ;;
+    --mount)
+        shift
+        cmd_mount "$@"
+        ;;
+    --remount-rw)
+        cmd_remount_rw
+        ;;
+    --chroot)
+        cmd_chroot
+        ;;
+    --umount)
+        cmd_umount
+        ;;
+    -h|--help)
+        usage
+        ;;
+    *)
+        echo "Unknown command: $1" >&2
+        usage >&2
+        exit 1
+        ;;
+esac
